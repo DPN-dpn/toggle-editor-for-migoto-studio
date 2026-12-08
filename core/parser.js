@@ -2,7 +2,16 @@
  * XXMI 토글 & 메쉬 매니저 - INI 파서 및 조건문 생성 엔진 (Core 모듈)
  * 3DMigoto/XXMI 특화: 다중 drawindexed 분할 섹션, if-endif 제어 블록, 주석 및 헤더 무손실 보존
  */
-import { isContentLine, isAuxiliaryPipelineSection, toElement, findConstantsCommentLineIndex, findSectionEndIndex, removeEmptySection } from './utils.js';
+import {
+  isContentLine,
+  isAuxiliaryPipelineSection,
+  toElement,
+  findConstantsCommentLineIndex,
+  findSectionEndIndex,
+  removeEmptySection,
+  detectLineEnding,
+  matchSectionHeader,
+} from './utils.js';
 import { ensureActivePipeline, removeActivePipeline } from './active_pipeline.js';
 import * as ttl from './ttl.js';
 
@@ -122,6 +131,8 @@ export function parseIniDocument(iniText) {
         isSkip: false,
         matchFirstIndex: scanMatchFirstIndex,
         condition: scanCondition,
+        _originalCondition: scanCondition,
+        _dirty: false,
         lineIndex: i,
       });
 
@@ -150,6 +161,8 @@ export function parseIniDocument(iniText) {
         isSkip: true,
         matchFirstIndex: scanMatchFirstIndex,
         condition: scanCondition,
+        _originalCondition: scanCondition,
+        _dirty: false,
         lineIndex: i,
       });
 
@@ -159,6 +172,8 @@ export function parseIniDocument(iniText) {
     } else if (ttl.isTtlRunCommand(trimmed)) {
       // ZZMI TTL 드로우 구문 발견! (run = CommandList\TTL\Draw)
       const ttlCall = ttl.extractTtlBlock(lines, i, scanSection || 'Global', scanCondition);
+      ttlCall._originalCondition = ttlCall.condition || null;
+      ttlCall._dirty = false;
       allDrawCalls.push(ttlCall);
 
       scanPendingComments = [];
@@ -204,6 +219,11 @@ export function parseIniDocument(iniText) {
             defaultValue: defaultVal,
             isPersist: isPersist,
             states: ['0', '1'],
+            _originalName: varName,
+            _originalDefaultValue: defaultVal,
+            _originalIsPersist: isPersist,
+            _isNew: false,
+            _dirty: false,
           });
         }
       }
@@ -216,6 +236,11 @@ export function parseIniDocument(iniText) {
             defaultValue: v,
             isPersist: true,
             states: ['0', '1'],
+            _originalName: k,
+            _originalDefaultValue: v,
+            _originalIsPersist: true,
+            _isNew: false,
+            _dirty: false,
           });
         }
       }
@@ -250,6 +275,10 @@ export function parseIniDocument(iniText) {
         variableName: varName,
         states: states,
         extraProps: extraProps,
+        _originalSectionName: currentSection,
+        _originalVariableName: varName,
+        _isNew: false,
+        _dirty: false,
       });
     } else {
       let sectionDraws = drawCallsBySection.get(lowerName) || [];
@@ -294,6 +323,7 @@ export function parseIniDocument(iniText) {
       if (hasDrawIndexed) {
         // 메쉬 드로우 섹션: 섹션 헤더에 적힌 무조건적 handling = skip은 헤더 속성으로 보존하고 drawCalls에서 제외
         const actualDrawCalls = sectionDraws.filter(d => d.value !== 'handling = skip');
+        actualDrawCalls.forEach((d, idx) => { d._sectionOrdinal = idx; });
         if (actualDrawCalls.length > 0) {
           meshSections.push({
             id: `mesh_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
@@ -318,9 +348,13 @@ export function parseIniDocument(iniText) {
             value: 'handling = skip',
             isSkip: true,
             condition: null,
+            _originalCondition: null,
+            _dirty: false,
+            _sectionOrdinal: 0,
           }];
         } else {
-          skipCalls.forEach(sc => {
+          skipCalls.forEach((sc, idx) => {
+            sc._sectionOrdinal = idx;
             if (!sc.comment && (!sc.name || sc.name.startsWith('drawindexed') || sc.name === '메쉬 지우기 (스킵)')) {
               sc.name = `${dispName} (스킵)`;
             }
@@ -448,18 +482,45 @@ export function buildToggleSnippet(toggle) {
 }
 
 /**
- * 메쉬 섹션 내의 개별 drawindexed 호출마다 if-endif 조건 블록을 안전하게 주입/교체합니다.
- * 섹션 상단의 리소스/헤더 속성(hash, ib, Resource, run 등)은 100% 보존합니다.
+ * 인라인 주석(예: " ; comment" 또는 " # comment")을 분리하여 반환합니다.
+ */
+function extractTrailingComment(line) {
+  const idx = line.search(/\s+[;#]/);
+  return idx !== -1 ? line.slice(idx) : '';
+}
+
+/**
+ * 한 단계 들여쓰기(\t 또는 최대 4칸 스페이스)를 제거합니다.
+ */
+function unindentOneLevel(line, minIndent = '') {
+  if (!line.trim()) return line;
+  if (line.startsWith(minIndent + '\t')) {
+    return minIndent + line.slice(minIndent.length + 1);
+  }
+  const rest = line.startsWith(minIndent) ? line.slice(minIndent.length) : line;
+  const unindented = rest.replace(/^(?:\t| {1,4})/, '');
+  return (line.startsWith(minIndent) ? minIndent : '') + unindented;
+}
+
+/**
+ * 메쉬 섹션 내의 개별 drawindexed / TTL / handling = skip 호출에 대해
+ * 실제로 조건이 변경된 항목만 핀포인트로 if-endif 블록을 주입/수정/해제합니다.
+ * 변경되지 않은 항목, 주석, 일반 코드, 다음 섹션 헤더 주석은 100% 원형 보존합니다.
  */
 export function injectDrawIndexedConditions(fullText, sectionName, drawCalls) {
+  if (!fullText || typeof fullText !== 'string' || !sectionName || !Array.isArray(drawCalls) || drawCalls.length === 0) {
+    return fullText;
+  }
+
+  const eol = detectLineEnding(fullText);
   const lines = fullText.split(/\r?\n/);
   let targetStartIdx = -1;
   let targetEndIdx = lines.length;
 
   for (let i = 0; i < lines.length; i++) {
-    const match = lines[i].trim().match(/^\[(.*?)\](?:\s*[;#].*)?$/);
-    if (match) {
-      if (match[1].trim().toLowerCase() === sectionName.toLowerCase()) {
+    const secName = matchSectionHeader(lines[i]);
+    if (secName !== null) {
+      if (secName.toLowerCase() === sectionName.toLowerCase()) {
         targetStartIdx = i;
       } else if (targetStartIdx !== -1) {
         targetEndIdx = i;
@@ -470,112 +531,214 @@ export function injectDrawIndexedConditions(fullText, sectionName, drawCalls) {
 
   if (targetStartIdx === -1) return fullText;
 
-  const sectionLines = lines.slice(targetStartIdx, targetEndIdx);
-  if (sectionLines.length === 0) return fullText;
+  const hasOnlySkip = drawCalls.every(d => d.value === 'handling = skip');
 
-  const hasOnlySkip = drawCalls.length > 0 && drawCalls.every(d => d.value === 'handling = skip');
-  let drawStartIndex = -1;
-  let runningCommentsStart = -1;
+  // 1단계: 대상 섹션 내의 모든 if-endif 블록과 실제 drawCall 위치 수집
+  const ifBlocks = [];
+  const ifStack = [];
+  const foundCalls = [];
 
-  for (let i = 1; i < sectionLines.length; i++) {
-    const trimmed = sectionLines[i].trim();
-    if (!trimmed) {
-      runningCommentsStart = -1;
+  for (let i = targetStartIdx + 1; i < targetEndIdx; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed || trimmed.startsWith(';') || trimmed.startsWith('#')) continue;
+
+    const ifMatch = trimmed.match(/^if\s+(.*?)(?:\s*[;#].*)?$/i);
+    const elseIfMatch = trimmed.match(/^(?:else\s+if|elif)\s+(.*?)(?:\s*[;#].*)?$/i);
+    const elseMatch = trimmed.match(/^else(?:\s*[;#].*)?$/i);
+    const endifMatch = trimmed.match(/^endif(?:\s*[;#].*)?$/i);
+
+    if (ifMatch) {
+      const block = {
+        ifIdx: i,
+        endifIdx: -1,
+        cond: ifMatch[1].trim(),
+        hasBranch: false,
+      };
+      ifBlocks.push(block);
+      ifStack.push(block);
+      continue;
+    }
+    if (elseIfMatch) {
+      if (ifStack.length > 0) {
+        ifStack[ifStack.length - 1].hasBranch = true;
+        ifStack[ifStack.length - 1].activeCond = elseIfMatch[1].trim();
+      }
+      continue;
+    }
+    if (elseMatch) {
+      if (ifStack.length > 0) {
+        ifStack[ifStack.length - 1].hasBranch = true;
+        ifStack[ifStack.length - 1].activeCond = 'else';
+      }
+      continue;
+    }
+    if (endifMatch) {
+      if (ifStack.length > 0) {
+        const closed = ifStack.pop();
+        closed.endifIdx = i;
+      }
       continue;
     }
 
-    if (trimmed.startsWith(';') || trimmed.startsWith('#')) {
-      if (runningCommentsStart === -1) {
-        runningCommentsStart = i;
-      }
-      continue;
-    }
+    const currentBlock = ifStack.length > 0 ? ifStack[ifStack.length - 1] : null;
+    const currentCond = currentBlock
+      ? (currentBlock.hasBranch ? (currentBlock.activeCond || currentBlock.cond) : currentBlock.cond)
+      : null;
 
-    const isDraw = trimmed.match(/^drawindexed\s*=/i);
-    const isIf = trimmed.match(/^if\s+/i);
-    const isSkip = hasOnlySkip && trimmed.match(/^handling\s*=\s*skip\b/i);
-    const isTtl = ttl.isTtlProperty(trimmed) || ttl.isTtlRunCommand(trimmed);
-
-    if (isDraw || isIf || isSkip || isTtl) {
-      drawStartIndex = runningCommentsStart !== -1 ? runningCommentsStart : i;
-      break;
-    }
-
-    runningCommentsStart = -1;
-  }
-
-  let headerLines = [];
-  if (drawStartIndex !== -1) {
-    headerLines = sectionLines.slice(0, drawStartIndex);
-  } else {
-    headerLines = [...sectionLines];
-  }
-
-  while (headerLines.length > 1 && !headerLines[headerLines.length - 1].trim()) {
-    headerLines.pop();
-  }
-
-  const generatedDrawLines = [];
-  drawCalls.forEach(call => {
-    generatedDrawLines.push('');
-
-    if (call.value === 'handling = skip') {
-      if (call.comment) {
-        call.comment.split('\n').forEach(c => {
-          const cleaned = c.replace(/^[;#]\s?/, '').trim();
-          if (cleaned) {
-            generatedDrawLines.push(`; ${cleaned}`);
-          }
+    if (/^drawindexed\s*=/i.test(trimmed)) {
+      if (!hasOnlySkip) {
+        foundCalls.push({
+          type: 'draw',
+          stmtStart: i,
+          stmtEnd: i,
+          currentCond,
+          enclosingBlock: currentBlock,
         });
-      } else if (call.name && !call.name.startsWith('drawindexed =')) {
-        generatedDrawLines.push(`; ${call.name}`);
       }
-
-      if (call.condition && call.condition.trim()) {
-        generatedDrawLines.push(`if ${call.condition.trim()}`);
-        generatedDrawLines.push(`\thandling = skip`);
-        generatedDrawLines.push(`endif`);
-      }
-    } else if (call.isTTL) {
-      if (call.condition && call.condition.trim()) {
-        generatedDrawLines.push(`if ${call.condition.trim()}`);
-        const formatted = ttl.formatTtlLines(call, '\t');
-        generatedDrawLines.push(...formatted);
-        generatedDrawLines.push(`endif`);
-      } else {
-        const formatted = ttl.formatTtlLines(call, '');
-        generatedDrawLines.push(...formatted);
-      }
-    } else {
-      if (call.comment) {
-        call.comment.split('\n').forEach(c => {
-          const cleaned = c.replace(/^[;#]\s?/, '').trim();
-          if (cleaned) {
-            generatedDrawLines.push(`; ${cleaned}`);
-          }
+    } else if (/^handling\s*=\s*skip\b/i.test(trimmed)) {
+      if (hasOnlySkip) {
+        foundCalls.push({
+          type: 'skip',
+          stmtStart: i,
+          stmtEnd: i,
+          currentCond,
+          enclosingBlock: currentBlock,
         });
-      } else if (call.name && !call.name.startsWith('drawindexed =')) {
-        generatedDrawLines.push(`; ${call.name}`);
       }
-
-      if (call.condition && call.condition.trim()) {
-        generatedDrawLines.push(`if ${call.condition.trim()}`);
-        generatedDrawLines.push(`\tdrawindexed = ${call.value || 'auto'}`);
-        generatedDrawLines.push(`endif`);
-      } else {
-        generatedDrawLines.push(`drawindexed = ${call.value || 'auto'}`);
+    } else if (ttl.isTtlRunCommand(trimmed)) {
+      if (!hasOnlySkip) {
+        // TTL 속성 줄만 거슬러 올라가며 블록 시작점 탐색 (일반 주석은 바깥에 유지)
+        let stmtStart = i;
+        let j = i - 1;
+        while (j > targetStartIdx) {
+          const prevTrimmed = lines[j].trim();
+          if (!prevTrimmed) break;
+          if (ttl.isTtlProperty(prevTrimmed) || ttl.parseCommentedDrawIndexed(prevTrimmed)) {
+            stmtStart = j;
+            j--;
+            continue;
+          }
+          break;
+        }
+        foundCalls.push({
+          type: 'ttl',
+          stmtStart,
+          stmtEnd: i,
+          currentCond,
+          enclosingBlock: currentBlock,
+        });
       }
     }
+  }
+
+  // 2단계: 신규 스킵 섹션(아직 handling = skip이 없는 경우) 처리
+  if (hasOnlySkip && foundCalls.length === 0) {
+    const newSkipCalls = drawCalls.filter(c => c.condition && c.condition.trim());
+    if (newSkipCalls.length === 0) return fullText;
+
+    const insertIdx = findSectionEndIndex(lines, targetStartIdx);
+    const toInsert = [];
+    newSkipCalls.forEach(c => {
+      toInsert.push(`if ${c.condition.trim()}`);
+      toInsert.push('\thandling = skip');
+      toInsert.push('endif');
+    });
+    lines.splice(insertIdx, 0, ...toInsert);
+    return lines.join(eol);
+  }
+
+  // 3단계: 실제 조건이 변경된 drawCall만 추려냄
+  const edits = [];
+  drawCalls.forEach((call, idx) => {
+    const ordinal = typeof call._sectionOrdinal === 'number' ? call._sectionOrdinal : idx;
+    const found = foundCalls[ordinal];
+    if (!found) return;
+
+    const desiredCond = (call.condition && call.condition.trim()) ? call.condition.trim() : null;
+    const currentCond = (found.currentCond && found.currentCond.trim()) ? found.currentCond.trim() : null;
+
+    // 조건이 이미 동일하면 절대 건드리지 않음
+    if (desiredCond === currentCond) {
+      // 단, 스킵 섹션에서 사용자가 명시적으로 조건을 초기화/해제하여
+      // 무조건 handling = skip을 제거하고자 한 경우에만 예외 처리
+      if (!(found.type === 'skip' && desiredCond === null && call._dirty)) {
+        return;
+      }
+    }
+
+    edits.push({ call, found, desiredCond });
   });
 
-  const finalSectionLines = [
-    ...headerLines,
-    ...generatedDrawLines,
-    '',
-  ];
+  if (edits.length === 0) {
+    return fullText;
+  }
 
-  lines.splice(targetStartIdx, targetEndIdx - targetStartIdx, ...finalSectionLines);
-  return lines.join('\n');
+  // 4단계: 아래쪽 라인부터 역순으로 핀포인트 수정 (위쪽 라인 인덱스 불변 보장)
+  edits.sort((a, b) => b.found.stmtStart - a.found.stmtStart);
+
+  for (const { found, desiredCond } of edits) {
+    const { stmtStart, stmtEnd, enclosingBlock, type } = found;
+
+    // 이 drawCall이 단일 단순 if ... endif 블록의 유일한 실행 구문인지 판별
+    let isSimpleWrapper = false;
+    if (enclosingBlock && !enclosingBlock.hasBranch && enclosingBlock.endifIdx !== -1) {
+      let hasOtherContent = false;
+      for (let k = enclosingBlock.ifIdx + 1; k < enclosingBlock.endifIdx; k++) {
+        if (k >= stmtStart && k <= stmtEnd) continue;
+        if (isContentLine(lines[k])) {
+          hasOtherContent = true;
+          break;
+        }
+      }
+      isSimpleWrapper = !hasOtherContent;
+    }
+
+    if (isSimpleWrapper) {
+      const ifLine = lines[enclosingBlock.ifIdx];
+      const ifIndent = (ifLine.match(/^(\s*)/) || ['', ''])[1];
+      const ifComment = extractTrailingComment(ifLine);
+
+      if (desiredCond) {
+        // 기존 if 헤더의 조건식만 제자리 교체 (내부 코드/주석/들여쓰기 100% 유지)
+        lines[enclosingBlock.ifIdx] = `${ifIndent}if ${desiredCond}${ifComment}`;
+      } else if (type === 'skip') {
+        // 스킵 섹션에서 조건 해제 시 if / handling = skip / endif만 제거 (내부 주석은 유지)
+        const keptComments = [];
+        for (let k = enclosingBlock.ifIdx + 1; k < enclosingBlock.endifIdx; k++) {
+          if (k >= stmtStart && k <= stmtEnd) continue;
+          const t = lines[k].trim();
+          if (t.startsWith(';') || t.startsWith('#')) {
+            keptComments.push(unindentOneLevel(lines[k], ifIndent));
+          }
+        }
+        lines.splice(enclosingBlock.ifIdx, enclosingBlock.endifIdx - enclosingBlock.ifIdx + 1, ...keptComments);
+      } else {
+        // 일반 drawindexed / TTL: if, endif 줄만 제거하고 내부 라인 들여쓰기 한 단계 복원
+        lines.splice(enclosingBlock.endifIdx, 1);
+        for (let k = enclosingBlock.ifIdx + 1; k < enclosingBlock.endifIdx; k++) {
+          lines[k] = unindentOneLevel(lines[k], ifIndent);
+        }
+        lines.splice(enclosingBlock.ifIdx, 1);
+      }
+    } else {
+      if (desiredCond) {
+        const baseIndent = (lines[stmtStart].match(/^(\s*)/) || ['', ''])[1];
+        const wrapped = [
+          `${baseIndent}if ${desiredCond}`,
+          ...lines.slice(stmtStart, stmtEnd + 1).map(l => {
+            if (!l.trim()) return l;
+            return `${baseIndent}\t${l.startsWith(baseIndent) ? l.slice(baseIndent.length) : l.trimStart()}`;
+          }),
+          `${baseIndent}endif`,
+        ];
+        lines.splice(stmtStart, stmtEnd - stmtStart + 1, ...wrapped);
+      } else if (type === 'skip') {
+        lines.splice(stmtStart, stmtEnd - stmtStart + 1);
+      }
+    }
+  }
+
+  return lines.join(eol);
 }
 
 /**
@@ -585,17 +748,20 @@ export function injectDrawIndexedConditions(fullText, sectionName, drawCalls) {
 export function ensureConstantVariable(fullText, varName, defaultVal = 0) {
   if (!varName || !varName.startsWith('$')) return fullText;
 
+  const eol = detectLineEnding(fullText);
   const lines = fullText.split(/\r?\n/);
   let constStart = -1;
   let constEnd = lines.length;
 
   for (let i = 0; i < lines.length; i++) {
-    const trimmed = lines[i].trim();
-    if (trimmed.match(/^\[Constants\]/i)) {
-      constStart = i;
-    } else if (constStart !== -1 && trimmed.startsWith('[') && trimmed.includes(']')) {
-      constEnd = i;
-      break;
+    const secName = matchSectionHeader(lines[i]);
+    if (secName !== null) {
+      if (secName.toLowerCase() === 'constants') {
+        constStart = i;
+      } else if (constStart !== -1) {
+        constEnd = i;
+        break;
+      }
     }
   }
 
@@ -610,13 +776,10 @@ export function ensureConstantVariable(fullText, varName, defaultVal = 0) {
       }
     }
 
-    // 선언이 없는 경우 [Constants] 섹션 끝에 추가
-    let insertIdx = constEnd;
-    while (insertIdx > constStart + 1 && !lines[insertIdx - 1].trim()) {
-      insertIdx--;
-    }
+    // 선언이 없는 경우 [Constants] 섹션의 실제 코드 끝에 추가 (다음 섹션 주석 침범 방지)
+    const insertIdx = findSectionEndIndex(lines, constStart);
     lines.splice(insertIdx, 0, `global persist ${varName} = ${defaultVal}`);
-    return lines.join('\n');
+    return lines.join(eol);
   }
 
   // 2. [Constants] 섹션이 아예 없을 때: ; Constants ------------------------- 주석 확인
@@ -635,30 +798,33 @@ export function ensureConstantVariable(fullText, varName, defaultVal = 0) {
     }
     newConstLines.push('');
     lines.splice(insertIdx, 0, ...newConstLines);
-    return lines.join('\n');
+    return lines.join(eol);
   }
 
-  return `[Constants]\nglobal persist ${varName} = ${defaultVal}\n\n` + fullText;
+  return `[Constants]${eol}global persist ${varName} = ${defaultVal}${eol}${eol}` + fullText;
 }
 
 /**
- * [Constants] 섹션에 변수를 추가하거나 기존 변수 선언(값/persist 여부)을 갱신합니다.
- * [Constants]가 없는 경우 ; Constants ------------------------- 주석 아래에 추가합니다.
+ * [Constants] 섹션에 변수를 추가하거나 기존 변수 선언(값/persist 여부/이름)을 갱신합니다.
+ * 기존 라인 수정 시 들여쓰기와 후미 인라인 주석을 보존합니다.
  */
-export function upsertConstantVariable(fullText, varName, defaultVal = 0, isPersist = true) {
+export function upsertConstantVariable(fullText, varName, defaultVal = 0, isPersist = true, oldVarName = null) {
   if (!varName || !varName.startsWith('$')) return fullText;
 
+  const eol = detectLineEnding(fullText);
   const lines = fullText.split(/\r?\n/);
   let constStart = -1;
   let constEnd = lines.length;
 
   for (let i = 0; i < lines.length; i++) {
-    const trimmed = lines[i].trim();
-    if (trimmed.match(/^\[Constants\]/i)) {
-      constStart = i;
-    } else if (constStart !== -1 && trimmed.startsWith('[') && trimmed.includes(']')) {
-      constEnd = i;
-      break;
+    const secName = matchSectionHeader(lines[i]);
+    if (secName !== null) {
+      if (secName.toLowerCase() === 'constants') {
+        constStart = i;
+      } else if (constStart !== -1) {
+        constEnd = i;
+        break;
+      }
     }
   }
 
@@ -682,34 +848,40 @@ export function upsertConstantVariable(fullText, varName, defaultVal = 0, isPers
       }
       newConstLines.push('');
       lines.splice(insertIdx, 0, ...newConstLines);
-      return lines.join('\n');
+      return lines.join(eol);
     }
 
-    return `[Constants]\n${targetLine}\n\n` + fullText;
+    return `[Constants]${eol}${targetLine}${eol}${eol}` + fullText;
   }
 
-  let foundLineIdx = -1;
+  const searchName = (oldVarName && oldVarName.startsWith('$') && oldVarName.toLowerCase() !== varName.toLowerCase())
+    ? oldVarName
+    : varName;
+  const escapedSearch = searchName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const searchRegex = new RegExp(`^\\s*(?:global\\s+)?(?:persist\\s+)?${escapedSearch}\\s*=`, 'i');
   const escapedVar = varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const regex = new RegExp(`^\\s*(?:global\\s+)?(?:persist\\s+)?${escapedVar}\\s*=`, 'i');
+  const exactRegex = new RegExp(`^\\s*(?:global\\s+)?(?:persist\\s+)?${escapedVar}\\s*=`, 'i');
+
+  let foundLineIdx = -1;
   for (let i = constStart + 1; i < constEnd; i++) {
     const trimmed = lines[i].trim();
-    if (regex.test(trimmed)) {
+    if (searchRegex.test(trimmed) || exactRegex.test(trimmed)) {
       foundLineIdx = i;
       break;
     }
   }
 
   if (foundLineIdx !== -1) {
-    lines[foundLineIdx] = targetLine;
+    const origLine = lines[foundLineIdx];
+    const indent = (origLine.match(/^(\s*)/) || ['', ''])[1];
+    const inlineComment = extractTrailingComment(origLine);
+    lines[foundLineIdx] = `${indent}${targetLine}${inlineComment}`;
   } else {
-    let insertIdx = constEnd;
-    while (insertIdx > constStart + 1 && !lines[insertIdx - 1].trim()) {
-      insertIdx--;
-    }
+    const insertIdx = findSectionEndIndex(lines, constStart);
     lines.splice(insertIdx, 0, targetLine);
   }
 
-  return lines.join('\n');
+  return lines.join(eol);
 }
 
 /**
@@ -717,17 +889,20 @@ export function upsertConstantVariable(fullText, varName, defaultVal = 0, isPers
  */
 export function removeConstantVariable(fullText, varName) {
   if (!varName) return fullText;
+  const eol = detectLineEnding(fullText);
   const lines = fullText.split(/\r?\n/);
   let constStart = -1;
   let constEnd = lines.length;
 
   for (let i = 0; i < lines.length; i++) {
-    const trimmed = lines[i].trim();
-    if (trimmed.match(/^\[Constants\]/i)) {
-      constStart = i;
-    } else if (constStart !== -1 && trimmed.startsWith('[') && trimmed.includes(']')) {
-      constEnd = i;
-      break;
+    const secName = matchSectionHeader(lines[i]);
+    if (secName !== null) {
+      if (secName.toLowerCase() === 'constants') {
+        constStart = i;
+      } else if (constStart !== -1) {
+        constEnd = i;
+        break;
+      }
     }
   }
 
@@ -744,56 +919,115 @@ export function removeConstantVariable(fullText, varName) {
     filtered.push(lines[i]);
   }
 
-  const result = filtered.join('\n');
+  const result = filtered.join(eol);
   return removeEmptySection(result, 'Constants');
 }
 
 /**
  * 지정된 섹션에 키-값 쌍들을 업서트(제자리 갱신 또는 추가)합니다.
+ * 기존 섹션 수정 시 섹션 내 주석, 인라인 주석, extraProps, 다음 섹션 헤더 주석을 100% 보존합니다.
  */
-export function injectSectionProps(fullText, sectionName, props) {
+export function injectSectionProps(fullText, sectionName, props, options = {}) {
+  const eol = detectLineEnding(fullText);
   const lines = fullText.split(/\r?\n/);
   let startIdx = -1;
-  let endIdx = lines.length;
 
   for (let i = 0; i < lines.length; i++) {
-    const match = lines[i].trim().match(/^\[(.*?)\]$/);
-    if (match) {
-      if (match[1].trim().toLowerCase() === sectionName.toLowerCase()) {
-        startIdx = i;
-      } else if (startIdx !== -1) {
-        endIdx = i;
-        break;
-      }
+    const secName = matchSectionHeader(lines[i]);
+    if (secName !== null && secName.toLowerCase() === sectionName.toLowerCase()) {
+      startIdx = i;
+      break;
     }
   }
 
-  const newSectionLines = [`[${sectionName}]`];
+  if (startIdx !== -1) {
+    // 기존 섹션 헤더 이름 변경 지원 (인라인 주석 보존)
+    if (options.newSectionName && options.newSectionName !== sectionName) {
+      const headerIndent = (lines[startIdx].match(/^(\s*)/) || ['', ''])[1];
+      const headerComment = extractTrailingComment(lines[startIdx]);
+      lines[startIdx] = `${headerIndent}[${options.newSectionName}]${headerComment}`;
+    }
+
+    let sectionEnd = findSectionEndIndex(lines, startIdx);
+
+    // 제거 대상 키(예: 토글의 타겟 변수가 변경된 경우 이전 변수 키) 삭제
+    const removeKeySet = new Set((options.removeKeys || []).map(k => k.toLowerCase()));
+    if (removeKeySet.size > 0) {
+      for (let i = sectionEnd - 1; i > startIdx; i--) {
+        const trimmed = lines[i].trim();
+        if (!trimmed || trimmed.startsWith(';') || trimmed.startsWith('#')) continue;
+        const eqIdx = trimmed.indexOf('=');
+        if (eqIdx !== -1) {
+          const propKey = trimmed.slice(0, eqIdx).trim().toLowerCase();
+          if (removeKeySet.has(propKey)) {
+            lines.splice(i, 1);
+            sectionEnd--;
+          }
+        }
+      }
+    }
+
+    // 기존 프로퍼티 제자리 갱신 (인라인 주석 및 들여쓰기 보존)
+    const remainingKeys = new Map();
+    for (const [k, v] of Object.entries(props)) {
+      remainingKeys.set(k.toLowerCase(), { key: k, val: v });
+    }
+
+    for (let i = startIdx + 1; i < sectionEnd; i++) {
+      const raw = lines[i];
+      const trimmed = raw.trim();
+      if (!trimmed || trimmed.startsWith(';') || trimmed.startsWith('#')) continue;
+
+      const eqIdx = trimmed.indexOf('=');
+      if (eqIdx === -1) continue;
+
+      const propKey = trimmed.slice(0, eqIdx).trim();
+      const lowerKey = propKey.toLowerCase();
+      if (remainingKeys.has(lowerKey)) {
+        const { key, val } = remainingKeys.get(lowerKey);
+        const indent = (raw.match(/^(\s*)/) || ['', ''])[1];
+        const inlineComment = extractTrailingComment(raw);
+        lines[i] = `${indent}${key} = ${val}${inlineComment}`;
+        remainingKeys.delete(lowerKey);
+      }
+    }
+
+    // 기존 섹션에 없던 새 프로퍼티만 섹션 끝에 추가
+    if (remainingKeys.size > 0) {
+      const toAppend = [];
+      for (const { key, val } of remainingKeys.values()) {
+        toAppend.push(`${key} = ${val}`);
+      }
+      lines.splice(sectionEnd, 0, ...toAppend);
+    }
+
+    return lines.join(eol);
+  }
+
+  const targetSecName = options.newSectionName || sectionName;
+  const newSectionLines = [`[${targetSecName}]`];
   for (const [k, v] of Object.entries(props)) {
     newSectionLines.push(`${k} = ${v}`);
   }
 
-  if (startIdx !== -1) {
-    lines.splice(startIdx, endIdx - startIdx, ...newSectionLines);
-  } else {
-    // 새 섹션 삽입 위치 계산:
-    // [Key...] 섹션이거나 Constants 블록에 속하는 섹션인 경우
-    const isKeySection = /^Key/i.test(sectionName);
+  // 새 섹션 삽입 위치 계산:
+  const isKeySection = /^Key/i.test(targetSecName);
 
-    // 1. 기존 [Key...] 섹션들이 이미 있는 경우: 마지막 [Key...] 섹션 바로 뒤에 배치
-    let lastKeyEnd = -1;
-    for (let i = 0; i < lines.length; i++) {
-      if (/^\[Key/i.test(lines[i].trim())) {
-        lastKeyEnd = findSectionEndIndex(lines, i);
-      }
+  // 1. 기존 [Key...] 섹션들이 이미 있는 경우: 마지막 [Key...] 섹션 바로 뒤에 배치
+  let lastKeyEnd = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (/^\[Key/i.test(lines[i].trim())) {
+      lastKeyEnd = findSectionEndIndex(lines, i);
     }
+  }
 
-    if (lastKeyEnd !== -1) {
-      lines.splice(lastKeyEnd, 0, '', ...newSectionLines);
-      return lines.join('\n');
-    }
+  if (lastKeyEnd !== -1 && isKeySection) {
+    lines.splice(lastKeyEnd, 0, '', ...newSectionLines);
+    return lines.join(eol);
+  }
 
-    // 2. [Present] 섹션이 있는 경우: [Present] 섹션 바로 뒤에 배치
+  // 2. [Present] 섹션이 있는 경우: [Present] 섹션 바로 뒤에 배치
+  if (isKeySection) {
     let presentStart = -1;
     for (let i = 0; i < lines.length; i++) {
       if (/^\[Presents?\]/i.test(lines[i].trim())) {
@@ -804,7 +1038,7 @@ export function injectSectionProps(fullText, sectionName, props) {
     if (presentStart !== -1) {
       const presentEnd = findSectionEndIndex(lines, presentStart);
       lines.splice(presentEnd, 0, '', ...newSectionLines);
-      return lines.join('\n');
+      return lines.join(eol);
     }
 
     // 3. [Constants] 섹션이 있는 경우: [Constants] 섹션 바로 뒤에 배치
@@ -818,7 +1052,7 @@ export function injectSectionProps(fullText, sectionName, props) {
     if (constStart !== -1) {
       const constEnd = findSectionEndIndex(lines, constStart);
       lines.splice(constEnd, 0, '', ...newSectionLines);
-      return lines.join('\n');
+      return lines.join(eol);
     }
 
     // 4. '; Constants -------------------------' 주석이 있는 경우: 해당 주석 바로 아래에 배치
@@ -835,50 +1069,51 @@ export function injectSectionProps(fullText, sectionName, props) {
       }
       newSectionLines.push('');
       lines.splice(insertIdx, 0, ...newSectionLines);
-      return lines.join('\n');
+      return lines.join(eol);
     }
 
     // 5. 첫 번째 섹션(예: [TextureOverride...])이 있다면 그 앞에 배치
     let firstSecIdx = -1;
     for (let i = 0; i < lines.length; i++) {
-      if (/^\[.*?\]$/.test(lines[i].trim())) {
+      if (matchSectionHeader(lines[i]) !== null) {
         firstSecIdx = i;
         break;
       }
     }
-    if (firstSecIdx !== -1 && isKeySection) {
+    if (firstSecIdx !== -1) {
       lines.splice(firstSecIdx, 0, ...newSectionLines, '');
-      return lines.join('\n');
+      return lines.join(eol);
     }
-
-    // 6. 그 외 기본 fallback (파일 끝에 추가)
-    lines.push('', ...newSectionLines);
   }
-  return lines.join('\n');
+
+  // 6. 그 외 기본 fallback (파일 끝에 추가 — 예: 새 스킵 섹션)
+  lines.push('', ...newSectionLines);
+  return lines.join(eol);
 }
 
 /**
- * 문서에서 특정 섹션을 삭제합니다.
+ * 문서에서 특정 섹션을 삭제합니다. (다음 섹션 헤더 앞의 주석은 보존합니다.)
  */
 export function removeSectionFromText(fullText, sectionName) {
+  const eol = detectLineEnding(fullText);
   const lines = fullText.split(/\r?\n/);
   let startIdx = -1;
-  let endIdx = lines.length;
 
   for (let i = 0; i < lines.length; i++) {
-    const match = lines[i].trim().match(/^\[(.*?)\]$/);
-    if (match) {
-      if (match[1].trim().toLowerCase() === sectionName.toLowerCase()) {
-        startIdx = i;
-      } else if (startIdx !== -1) {
-        endIdx = i;
-        break;
-      }
+    const secName = matchSectionHeader(lines[i]);
+    if (secName !== null && secName.toLowerCase() === sectionName.toLowerCase()) {
+      startIdx = i;
+      break;
     }
   }
 
   if (startIdx !== -1) {
-    lines.splice(startIdx, endIdx - startIdx);
+    let deleteEndIdx = findSectionEndIndex(lines, startIdx);
+    // 섹션 뒤에 붙은 빈 줄 1개만 함께 정리 (다음 섹션 주석은 보존)
+    if (deleteEndIdx < lines.length && !lines[deleteEndIdx].trim()) {
+      deleteEndIdx++;
+    }
+    lines.splice(startIdx, deleteEndIdx - startIdx);
   }
-  return lines.join('\n');
+  return lines.join(eol);
 }

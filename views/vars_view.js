@@ -48,6 +48,8 @@ export function createVarsView({ context, state, actions }) {
         name: `$custom_var_${idx}`,
         defaultValue: '0',
         isPersist: true,
+        _isNew: true,
+        _dirty: true,
       };
       state.constantVars.push(newVar);
       state.selectedVarId = newVar.id;
@@ -122,8 +124,10 @@ export function createVarsView({ context, state, actions }) {
         });
         if (!ok) return;
 
-        state.deletedVarNames = state.deletedVarNames || new Set();
-        state.deletedVarNames.add(curVar.name);
+        if (!curVar._isNew) {
+          state.deletedVarNames = state.deletedVarNames || new Set();
+          state.deletedVarNames.add(curVar._originalName || curVar.name);
+        }
 
         state.constantVars = state.constantVars.filter(v => v.id !== curVar.id);
         state.selectedVarId = state.constantVars.length > 0 ? state.constantVars[0].id : null;
@@ -168,6 +172,7 @@ export function createVarsView({ context, state, actions }) {
         let trimmed = val.trim();
         if (trimmed && !trimmed.startsWith('$')) trimmed = '$' + trimmed;
         curVar.name = trimmed;
+        curVar._dirty = true;
         updateVarsList();
         updateVarPreview();
       },
@@ -180,6 +185,7 @@ export function createVarsView({ context, state, actions }) {
       description: '게임 시작 시 적용될 변수의 초기값입니다.',
       onInput: (val) => {
         curVar.defaultValue = val.trim() || '0';
+        curVar._dirty = true;
         updateVarPreview();
       },
     });
@@ -189,6 +195,7 @@ export function createVarsView({ context, state, actions }) {
       checked: curVar.isPersist !== false,
       onChange: (checked) => {
         curVar.isPersist = checked;
+        curVar._dirty = true;
         updateVarPreview();
       },
     });

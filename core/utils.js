@@ -140,19 +140,54 @@ export function findConstantsCommentLineIndex(lines) {
 }
 
 /**
- * 특정 섹션의 끝 라인 인덱스(다음 섹션 시작 전 또는 후행 빈 라인 정리 위치)를 반환합니다.
+ * 텍스트에서 사용 중인 줄바꿈 문자(\r\n 또는 \n)를 감지합니다.
+ */
+export function detectLineEnding(text) {
+  if (typeof text === 'string' && text.includes('\r\n')) {
+    return '\r\n';
+  }
+  return '\n';
+}
+
+/**
+ * 섹션 헤더 라인인지 확인하고 섹션 이름을 반환합니다.
+ * 예: [Constants], [TextureOverrideBody] ; comment
+ */
+export function matchSectionHeader(line) {
+  if (!line) return null;
+  const match = line.trim().match(/^\[\s*([^\]]+)\s*\](?:\s*[;#].*)?$/);
+  return match ? match[1].trim() : null;
+}
+
+/**
+ * 특정 섹션의 끝 라인 인덱스(다음 섹션 헤더 직전 공백 및 다음 섹션용 주석 블록 제외)를 반환합니다.
  */
 export function findSectionEndIndex(lines, secStartIdx) {
   if (!Array.isArray(lines) || secStartIdx < 0) return lines ? lines.length : 0;
-  let end = lines.length;
+  let nextSecIdx = lines.length;
   for (let i = secStartIdx + 1; i < lines.length; i++) {
-    if (lines[i].trim().match(/^\[(.*?)\]$/)) {
-      end = i;
+    if (matchSectionHeader(lines[i]) !== null) {
+      nextSecIdx = i;
       break;
     }
   }
-  while (end > secStartIdx + 1 && !lines[end - 1].trim()) {
-    end--;
+
+  let end = nextSecIdx;
+  if (nextSecIdx < lines.length) {
+    // 다음 섹션 헤더 앞에 붙은 빈 줄 및 다음 섹션용 주석/구분선을 침범하지 않도록
+    // 현재 섹션의 마지막 유효 코드 라인 직후로 이동
+    while (end > secStartIdx + 1) {
+      const trimmed = lines[end - 1].trim();
+      if (!trimmed || trimmed.startsWith(';') || trimmed.startsWith('#')) {
+        end--;
+      } else {
+        break;
+      }
+    }
+  } else {
+    while (end > secStartIdx + 1 && !lines[end - 1].trim()) {
+      end--;
+    }
   }
   return end;
 }
@@ -162,14 +197,15 @@ export function findSectionEndIndex(lines, secStartIdx) {
  */
 export function removeEmptySection(fullText, sectionName) {
   if (!fullText || typeof fullText !== 'string' || !sectionName) return fullText;
+  const eol = detectLineEnding(fullText);
   const lines = fullText.split(/\r?\n/);
   let startIdx = -1;
   let nextSecIdx = lines.length;
 
   for (let i = 0; i < lines.length; i++) {
-    const match = lines[i].trim().match(/^\[(.*?)\]$/);
-    if (match) {
-      if (match[1].trim().toLowerCase() === sectionName.toLowerCase()) {
+    const secName = matchSectionHeader(lines[i]);
+    if (secName !== null) {
+      if (secName.toLowerCase() === sectionName.toLowerCase()) {
         startIdx = i;
       } else if (startIdx !== -1) {
         nextSecIdx = i;
@@ -195,7 +231,7 @@ export function removeEmptySection(fullText, sectionName) {
     return fullText; // 내용이 남아있으므로 삭제하지 않음
   }
 
-  // 내용이 없으므로 startIdx(헤더)부터 빈 라인 정리하여 삭제
+  // 내용이 없으므로 startIdx(헤더)부터 뒤따르는 빈 줄만 정리하여 삭제 (주석은 보존)
   let deleteEndIdx = startIdx + 1;
   while (deleteEndIdx < nextSecIdx && !lines[deleteEndIdx].trim()) {
     deleteEndIdx++;
@@ -207,5 +243,5 @@ export function removeEmptySection(fullText, sectionName) {
   }
 
   lines.splice(deleteStartIdx, deleteEndIdx - deleteStartIdx);
-  return lines.join('\n');
+  return lines.join(eol);
 }

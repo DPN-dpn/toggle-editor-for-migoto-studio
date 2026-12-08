@@ -85,6 +85,8 @@ export function createKeysView({ context, state, actions }) {
         variableName: nextVar,
         states: initialStates,
         condition: '$active == 1',
+        _isNew: true,
+        _dirty: true,
       };
       state.toggles.push(newToggle);
       state.selectedToggleId = newToggle.id;
@@ -168,8 +170,10 @@ export function createKeysView({ context, state, actions }) {
         });
         if (!ok) return;
 
-        state.deletedToggleSections = state.deletedToggleSections || new Set();
-        state.deletedToggleSections.add(toggle.sectionName);
+        if (!toggle._isNew) {
+          state.deletedToggleSections = state.deletedToggleSections || new Set();
+          state.deletedToggleSections.add(toggle._originalSectionName || toggle.sectionName);
+        }
 
         state.toggles = state.toggles.filter(t => t.id !== toggle.id);
         state.selectedToggleId = state.toggles.length > 0 ? state.toggles[0].id : null;
@@ -204,6 +208,7 @@ export function createKeysView({ context, state, actions }) {
       onInput: (val) => {
         validateSection(val);
         toggle.sectionName = getFullSectionName(val);
+        toggle._dirty = true;
         updateKeysList();
         updatePreview();
       },
@@ -218,6 +223,7 @@ export function createKeysView({ context, state, actions }) {
       description: '[키 도우미] 버튼을 눌러 실시간 키 감지 및 3DMigoto 가상키를 설정할 수 있습니다.',
       onChange: (val) => {
         toggle.key = val;
+        toggle._dirty = true;
         updateKeysList();
         updatePreview();
       },
@@ -255,6 +261,7 @@ export function createKeysView({ context, state, actions }) {
       ],
       onChange: (val) => {
         toggle.type = val;
+        toggle._dirty = true;
         updateKeysList();
         updatePreview();
       },
@@ -285,6 +292,7 @@ export function createKeysView({ context, state, actions }) {
       description: '변수명과 순환할 상태값 구문(예: $var = 0, 1)을 직접 작성하세요.',
       onInput: (val) => {
         toggle.customVarLine = val;
+        toggle._dirty = true;
         const trimmed = val.trim();
         const eqIdx = trimmed.indexOf('=');
         if (eqIdx !== -1) {
@@ -317,6 +325,7 @@ export function createKeysView({ context, state, actions }) {
       onInput: (val) => {
         const parts = val.split(',').map(s => s.trim()).filter(Boolean);
         toggle.states = parts.length > 0 ? parts : ['0', '1'];
+        toggle._dirty = true;
         updateKeysList();
         updatePreview();
         actions.onKeysChanged?.();
@@ -333,6 +342,7 @@ export function createKeysView({ context, state, actions }) {
       options: varOptions,
       description: '[변수 설정] 탭에 등록된 변수를 선택하거나 직접 구문을 작성합니다.',
       onChange: (val) => {
+        toggle._dirty = true;
         if (val === '__custom__') {
           isCustomVar = true;
           toggle.isCustomVar = true;

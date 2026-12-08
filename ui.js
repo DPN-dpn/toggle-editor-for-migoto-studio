@@ -196,7 +196,15 @@ export async function renderToggleManagerTab(container, context) {
         context.ui.showToast('적용할 INI 파일이나 메쉬 정보가 없습니다.', 'warn');
         return;
       }
-      let currentFull = await loadIniContent();
+      const originalFull = await loadIniContent();
+      let currentFull = originalFull;
+
+      const hadDeletions =
+        (state.deletedToggleSections && state.deletedToggleSections.size > 0) ||
+        (state.deletedVarNames && state.deletedVarNames.size > 0);
+      const hadToggleChanges =
+        (state.deletedToggleSections && state.deletedToggleSections.size > 0) ||
+        state.toggles.some(t => t._dirty || t._isNew);
 
       // 1. 삭제 대기 중인 토글 키 섹션 제거
       if (state.deletedToggleSections && state.deletedToggleSections.size > 0) {
@@ -219,18 +227,32 @@ export async function renderToggleManagerTab(container, context) {
         }
       }
 
-      // 4. [Constants] 변수들 동기화
+      // 4. [Constants] 변수들 동기화 (실제로 추가/수정된 변수만 반영)
       state.constantVars.forEach(v => {
-        currentFull = upsertConstantVariable(currentFull, v.name, v.defaultValue || '0', v.isPersist);
+        if (!v._dirty && !v._isNew) return;
+        currentFull = upsertConstantVariable(
+          currentFull,
+          v.name,
+          v.defaultValue || '0',
+          v.isPersist,
+          v._originalName
+        );
       });
 
-      // 5. [Key...] 토글 섹션들 동기화
+      // 5. [Key...] 토글 섹션들 동기화 (실제로 추가/수정된 토글만 반영, 기존 condition/extraProps/주석 보존)
       state.toggles.forEach(t => {
+        if (!t._dirty && !t._isNew) return;
         const props = {
           key: t.key || 'no_modifiers VK_UP',
           type: t.type || 'cycle',
-          condition: '$active == 1',
         };
+        if (t._isNew) {
+          props.condition = t.condition || '$active == 1';
+        } else if (t.condition) {
+          props.condition = t.condition;
+        }
+
+        let activeVarKey = '';
         if (t.isCustomVar && t.customVarLine !== undefined) {
           const trimmedLine = t.customVarLine.trim();
           const eqIdx = trimmedLine.indexOf('=');
@@ -238,44 +260,75 @@ export async function renderToggleManagerTab(container, context) {
             const k = trimmedLine.slice(0, eqIdx).trim();
             const v = trimmedLine.slice(eqIdx + 1).trim();
             if (k) {
+              activeVarKey = k;
               props[k] = v;
               if (k.startsWith('$')) {
                 currentFull = ensureConstantVariable(currentFull, k, 0);
               }
             }
           } else if (trimmedLine) {
+            activeVarKey = trimmedLine;
             props[trimmedLine] = '0, 1';
             if (trimmedLine.startsWith('$')) {
               currentFull = ensureConstantVariable(currentFull, trimmedLine, 0);
             }
           }
         } else if (t.variableName) {
+          activeVarKey = t.variableName;
           const statesStr = Array.isArray(t.states) ? t.states.join(', ') : t.states;
           props[t.variableName] = statesStr;
           currentFull = ensureConstantVariable(currentFull, t.variableName, 0);
         }
-        currentFull = injectSectionProps(currentFull, t.sectionName, props);
-      });
 
-      // 6. 메쉬 섹션별 drawindexed / TTL / handling = skip 조건문 동기화
-      state.meshSections.forEach(m => {
-        if (m.drawCalls && m.drawCalls.length > 0) {
-          currentFull = injectDrawIndexedConditions(currentFull, m.sectionName, m.drawCalls);
+        const removeKeys = [];
+        if (
+          t._originalVariableName &&
+          activeVarKey &&
+          t._originalVariableName.toLowerCase() !== activeVarKey.toLowerCase()
+        ) {
+          removeKeys.push(t._originalVariableName);
         }
+
+        const targetSectionName = t._originalSectionName || t.sectionName;
+        currentFull = injectSectionProps(currentFull, targetSectionName, props, {
+          newSectionName: t.sectionName,
+          removeKeys,
+        });
       });
 
-      // 7. 토글 키가 존재할 때만 $active 파이프라인 자동 보장 (잔여 토글이 전혀 없으면 정리)
-      const hasAnyToggle = (state.toggles && state.toggles.length > 0) || /^\[Key/im.test(currentFull);
-      if (state.toggles && state.toggles.length > 0) {
-        currentFull = ensureActivePipeline(currentFull);
-      } else if (!hasAnyToggle) {
-        currentFull = removeActivePipeline(currentFull);
+      // 6. 메쉬 섹션별 drawindexed / TTL / handling = skip 조건문 동기화 (변경된 항목이 있는 섹션만 핀포인트 반영)
+      state.meshSections.forEach(m => {
+        if (!m.drawCalls || m.drawCalls.length === 0) return;
+        const hasDirtyCall = m.drawCalls.some(c =>
+          c._dirty ||
+          c._isNew ||
+          ((c.condition || '').trim() || null) !== ((c._originalCondition || '').trim() || null)
+        );
+        if (!hasDirtyCall) return;
+        currentFull = injectDrawIndexedConditions(currentFull, m.sectionName, m.drawCalls);
+      });
+
+      // 7. 토글 키가 추가/수정/삭제된 경우에만 $active 파이프라인 자동 보장 또는 정리
+      if (hadToggleChanges) {
+        const hasAnyToggle = (state.toggles && state.toggles.length > 0) || /^\[Key/im.test(currentFull);
+        if (state.toggles && state.toggles.length > 0) {
+          currentFull = ensureActivePipeline(currentFull);
+        } else if (!hasAnyToggle) {
+          currentFull = removeActivePipeline(currentFull);
+        }
       }
 
-      // 8. [Present], [Constants] 섹션에 내용이 안 남았으면 섹션도 함께 삭제
-      currentFull = removeEmptySection(currentFull, 'Present');
-      currentFull = removeEmptySection(currentFull, 'Presents');
-      currentFull = removeEmptySection(currentFull, 'Constants');
+      // 8. 삭제 작업이 있었을 때만 빈 [Present], [Constants] 섹션 정리
+      if (hadDeletions) {
+        currentFull = removeEmptySection(currentFull, 'Present');
+        currentFull = removeEmptySection(currentFull, 'Presents');
+        currentFull = removeEmptySection(currentFull, 'Constants');
+      }
+
+      if (currentFull === originalFull) {
+        context.ui.showToast('변경된 내용이 없습니다.', 'info');
+        return;
+      }
 
       await applyOrProposeIniChanges(currentFull, {
         title: 'INI 전체 설정 적용 제안',

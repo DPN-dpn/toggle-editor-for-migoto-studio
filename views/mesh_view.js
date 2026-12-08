@@ -141,6 +141,9 @@ export function createMeshView({ context, state, actions }) {
                   index: 0,
                   value: 'handling = skip',
                   condition: null,
+                  _originalCondition: null,
+                  _isNew: true,
+                  _dirty: true,
                 }],
               };
               state.meshSections.push(targetMesh);
@@ -179,7 +182,10 @@ export function createMeshView({ context, state, actions }) {
         (state.meshSections || []).forEach(m => {
           if (m.drawCalls) {
             m.drawCalls.forEach(call => {
-              call.condition = null;
+              if (call.condition !== null) {
+                call.condition = null;
+                call._dirty = true;
+              }
             });
           }
         });
@@ -356,7 +362,10 @@ export function createMeshView({ context, state, actions }) {
         if (!confirmed) return;
 
         curMesh.drawCalls.forEach(call => {
-          call.condition = null;
+          if (call.condition !== null) {
+            call.condition = null;
+            call._dirty = true;
+          }
         });
         state.meshMode = 'simple';
         updateMeshList();
@@ -453,6 +462,7 @@ export function createMeshView({ context, state, actions }) {
           const sorted = Array.from(selectedStates).sort((a, b) => a - b);
           curDrawCall.condition = sorted.map(st => `${currentVar} == ${st}`).join(' || ');
         }
+        curDrawCall._dirty = true;
         updatePreviewCode();
         updateSimpleFormula();
       }
@@ -519,7 +529,8 @@ export function createMeshView({ context, state, actions }) {
         simpleFormulaBox,
       ];
 
-      updateSimpleCondition();
+      updatePreviewCode();
+      updateSimpleFormula();
     }
     // [MODE 2] 복합 모드
     else if (state.meshMode === 'advanced') {
@@ -565,6 +576,7 @@ export function createMeshView({ context, state, actions }) {
             .map(r => `${r.varName} == ${r.val}`)
             .join(` ${currentAdvOp} `);
         }
+        curDrawCall._dirty = true;
         updatePreviewCode();
         updateAdvFormula();
       }
@@ -704,7 +716,8 @@ export function createMeshView({ context, state, actions }) {
         advFormulaBox,
       ];
 
-      updateAdvancedCondition();
+      updatePreviewCode();
+      updateAdvFormula();
     }
     // [MODE 3] 직접 입력
     else {
@@ -721,6 +734,7 @@ export function createMeshView({ context, state, actions }) {
         description: customDesc,
         onInput: (val) => {
           curDrawCall.condition = val.trim() || null;
+          curDrawCall._dirty = true;
           updatePreviewCode();
         },
       });

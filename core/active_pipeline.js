@@ -6,7 +6,7 @@
  * 3. vb2 = 가 있는 첫 번째 Blend 섹션 끝에 $active = 1 활성화 구문 보장
  */
 
-import { findConstantsCommentLineIndex, findSectionEndIndex, removeEmptySection } from './utils.js';
+import { findConstantsCommentLineIndex, findSectionEndIndex, removeEmptySection, detectLineEnding, matchSectionHeader } from './utils.js';
 
 /**
  * $active 변수 파이프라인을 검사하고 누락된 구문을 자동 주입합니다.
@@ -15,16 +15,17 @@ import { findConstantsCommentLineIndex, findSectionEndIndex, removeEmptySection 
  */
 export function ensureActivePipeline(fullText) {
   if (!fullText || typeof fullText !== 'string') return fullText;
+  const eol = detectLineEnding(fullText);
   let text = fullText;
 
   // 1. [Constants]에 $active 선언 확인 (global $active = 0 등)
   const activeConstRegex = /^\s*(?:global\s+(?:persist\s+)?)?\$active\s*=/mi;
   if (!activeConstRegex.test(text)) {
-    const constHeaderRegex = /^\[Constants\]/im;
+    const constHeaderRegex = /^\[Constants\](?:\s*[;#].*)?$/im;
     const match = constHeaderRegex.exec(text);
     if (match) {
       const insertPos = match.index + match[0].length;
-      text = text.slice(0, insertPos) + '\nglobal $active = 0' + text.slice(insertPos);
+      text = text.slice(0, insertPos) + `${eol}global $active = 0` + text.slice(insertPos);
     } else {
       // [Constants] 섹션이 없을 때: ; Constants ------------------------- 주석 확인
       const lines = text.split(/\r?\n/);
@@ -43,9 +44,9 @@ export function ensureActivePipeline(fullText) {
         }
         newConstLines.push('');
         lines.splice(insertIdx, 0, ...newConstLines);
-        text = lines.join('\n');
+        text = lines.join(eol);
       } else {
-        text = `[Constants]\nglobal $active = 0\n\n` + text;
+        text = `[Constants]${eol}global $active = 0${eol}${eol}` + text;
       }
     }
   }
@@ -53,11 +54,11 @@ export function ensureActivePipeline(fullText) {
   // 2. [Present] 섹션 및 post $active = 0 확인
   const postActiveRegex = /^\s*post\s+\$active\s*=\s*0\b/mi;
   if (!postActiveRegex.test(text)) {
-    const presentRegex = /^\[Presents?\]/im;
+    const presentRegex = /^\[Presents?\](?:\s*[;#].*)?$/im;
     const matchPresent = presentRegex.exec(text);
     if (matchPresent) {
       const insertPos = matchPresent.index + matchPresent[0].length;
-      text = text.slice(0, insertPos) + '\npost $active = 0' + text.slice(insertPos);
+      text = text.slice(0, insertPos) + `${eol}post $active = 0` + text.slice(insertPos);
     } else {
       // [Present] 섹션이 없을 때:
       // 위치 우선순위:
@@ -76,7 +77,7 @@ export function ensureActivePipeline(fullText) {
 
       if (keyIdx !== -1) {
         lines.splice(keyIdx, 0, '[Present]', 'post $active = 0', '');
-        text = lines.join('\n');
+        text = lines.join(eol);
       } else {
         let constStart = -1;
         for (let i = 0; i < lines.length; i++) {
@@ -88,7 +89,7 @@ export function ensureActivePipeline(fullText) {
         if (constStart !== -1) {
           const constEnd = findSectionEndIndex(lines, constStart);
           lines.splice(constEnd, 0, '', '[Present]', 'post $active = 0');
-          text = lines.join('\n');
+          text = lines.join(eol);
         } else {
           const commentIdx = findConstantsCommentLineIndex(lines);
           if (commentIdx !== -1) {
@@ -104,14 +105,14 @@ export function ensureActivePipeline(fullText) {
             }
             newPresent.push('');
             lines.splice(insertIdx, 0, ...newPresent);
-            text = lines.join('\n');
+            text = lines.join(eol);
           } else {
             const nextSecRegex = /^\[(?:TextureOverride|ShaderOverride)/im;
             const matchNextSec = nextSecRegex.exec(text);
             if (matchNextSec) {
-              text = text.slice(0, matchNextSec.index) + `[Present]\npost $active = 0\n\n` + text.slice(matchNextSec.index);
+              text = text.slice(0, matchNextSec.index) + `[Present]${eol}post $active = 0${eol}${eol}` + text.slice(matchNextSec.index);
             } else {
-              text += `\n\n[Present]\npost $active = 0\n`;
+              text += `${eol}${eol}[Present]${eol}post $active = 0${eol}`;
             }
           }
         }
@@ -124,14 +125,12 @@ export function ensureActivePipeline(fullText) {
   if (!activeSetRegex.test(text)) {
     const lines = text.split(/\r?\n/);
     let targetSectionStart = -1;
-    let targetSectionEnd = lines.length;
     let foundSection = false;
 
     for (let i = 0; i < lines.length; i++) {
       const trimmed = lines[i].trim();
-      if (trimmed.startsWith('[') && trimmed.includes(']')) {
+      if (matchSectionHeader(trimmed) !== null) {
         if (foundSection) {
-          targetSectionEnd = i;
           break;
         }
         targetSectionStart = i;
@@ -141,12 +140,9 @@ export function ensureActivePipeline(fullText) {
     }
 
     if (foundSection && targetSectionStart !== -1) {
-      let insertLineIdx = targetSectionEnd;
-      while (insertLineIdx > targetSectionStart + 1 && !lines[insertLineIdx - 1].trim()) {
-        insertLineIdx--;
-      }
+      const insertLineIdx = findSectionEndIndex(lines, targetSectionStart);
       lines.splice(insertLineIdx, 0, '$active = 1');
-      text = lines.join('\n');
+      text = lines.join(eol);
     }
   }
 
@@ -161,7 +157,7 @@ export function ensureActivePipeline(fullText) {
  */
 export function removeActivePipeline(fullText) {
   if (!fullText || typeof fullText !== 'string') return fullText;
-
+  const eol = detectLineEnding(fullText);
   const lines = fullText.split(/\r?\n/);
   const activeConstRegex = /^\s*(?:global\s+)?(?:persist\s+)?\$active\s*=/i;
   const postActiveRegex = /^\s*post\s+\$active\s*=/i;
@@ -173,9 +169,9 @@ export function removeActivePipeline(fullText) {
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
     const trimmed = raw.trim();
-    const secMatch = trimmed.match(/^\[(.*?)\]$/);
-    if (secMatch) {
-      currentSection = secMatch[1].trim().toLowerCase();
+    const secName = matchSectionHeader(trimmed);
+    if (secName !== null) {
+      currentSection = secName.toLowerCase();
       filtered.push(raw);
       continue;
     }
@@ -193,7 +189,7 @@ export function removeActivePipeline(fullText) {
     filtered.push(raw);
   }
 
-  let result = filtered.join('\n');
+  let result = filtered.join(eol);
   result = removeEmptySection(result, 'Present');
   result = removeEmptySection(result, 'Presents');
   result = removeEmptySection(result, 'Constants');
