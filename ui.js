@@ -45,8 +45,26 @@ export {
 export async function renderToggleManagerTab(container, context) {
   let iniFiles = await scanIniFiles(context);
   let currentIniPath = (iniFiles.length > 0 ? iniFiles[0].path : null);
+  const normalizePath = (p) => (p ? p.replace(/\\/g, '/').toLowerCase() : '');
+  const memoryBufferByPath = new Map();
 
   async function loadIniContent() {
+    const activeFile = typeof context.workspace?.getCurrentFile === 'function'
+      ? context.workspace.getCurrentFile()
+      : null;
+    if (
+      currentIniPath &&
+      activeFile?.path &&
+      normalizePath(activeFile.path) === normalizePath(currentIniPath) &&
+      typeof context.editor?.getText === 'function'
+    ) {
+      return context.editor.getText();
+    }
+
+    if (currentIniPath && memoryBufferByPath.has(normalizePath(currentIniPath))) {
+      return memoryBufferByPath.get(normalizePath(currentIniPath));
+    }
+
     if (currentIniPath && typeof context.workspace?.readTextFile === 'function') {
       try {
         return await context.workspace.readTextFile(currentIniPath);
@@ -58,15 +76,11 @@ export async function renderToggleManagerTab(container, context) {
   }
 
   async function saveIniContent(newContent) {
-    if (currentIniPath && typeof context.workspace?.writeTextFile === 'function') {
-      try {
-        await context.workspace.writeTextFile(currentIniPath, newContent);
-      } catch (err) {
-        context.logger?.warn('writeTextFile error:', err);
-      }
-    }
     if (context.editor && typeof context.editor.setText === 'function') {
       context.editor.setText(newContent);
+    }
+    if (currentIniPath) {
+      memoryBufferByPath.set(normalizePath(currentIniPath), newContent);
     }
   }
 
@@ -89,23 +103,14 @@ export async function renderToggleManagerTab(container, context) {
       try {
         const result = await context.editor.proposeChanges(newContent);
         if (result && result.accepted) {
-          const finalContent = context.editor.getText() || newContent;
-          if (currentIniPath && typeof context.workspace?.writeTextFile === 'function') {
-            try {
-              await context.workspace.writeTextFile(currentIniPath, finalContent);
-            } catch (err) {
-              context.logger?.error('writeTextFile failed:', err);
-            }
+          const finalContent = (typeof context.editor?.getText === 'function' ? context.editor.getText() : '') || newContent;
+          if (currentIniPath) {
+            memoryBufferByPath.set(normalizePath(currentIniPath), finalContent);
           }
-          if (typeof context.workspace?.saveCurrentFile === 'function') {
-            try {
-              await context.workspace.saveCurrentFile();
-            } catch (_) { }
-          }
-          await reloadDocument(true);
+          await reloadDocument(true, finalContent);
           if (typeof onAccepted === 'function') onAccepted();
-          context.logger?.info(`[${options.title || 'INI 변경'}] 변경 사항이 수락되어 파일에 반영되었습니다.`);
-          context.ui.showToast('변경 사항이 수락되어 INI에 반영되었습니다.', 'info');
+          context.logger?.info(`[${options.title || 'INI 변경'}] 변경 사항이 수락되어 에디터 메모리에 반영되었습니다.`);
+          context.ui.showToast('변경 사항이 에디터에 반영되었습니다. (저장하려면 Ctrl+S)', 'success');
           return true;
         } else {
           context.logger?.warn(`[${options.title || 'INI 변경'}] 사용자가 변경 제안을 되돌렸습니다.`);
@@ -113,15 +118,15 @@ export async function renderToggleManagerTab(container, context) {
           return false;
         }
       } catch (err) {
-        context.logger?.error('proposeChanges error, falling back to direct save:', err);
+        context.logger?.error('proposeChanges error, falling back to editor buffer update:', err);
       }
     }
 
     await saveIniContent(newContent);
-    await reloadDocument(true);
+    await reloadDocument(true, newContent);
     if (typeof onAccepted === 'function') onAccepted();
-    context.logger?.info(`[${options.title || 'INI 변경'}] 파일에 직접 반영되었습니다.`);
-    context.ui.showToast('INI에 반영되었습니다.', 'info');
+    context.logger?.info(`[${options.title || 'INI 변경'}] 에디터 메모리에 직접 반영되었습니다.`);
+    context.ui.showToast('에디터에 반영되었습니다. (저장하려면 Ctrl+S)', 'info');
     return true;
   }
 
@@ -186,6 +191,9 @@ export async function renderToggleManagerTab(container, context) {
     },
     onRefresh: async () => {
       context.logger?.info('INI 문서 목록 및 내용 새로고침');
+      if (state.currentIniPath) {
+        memoryBufferByPath.delete(normalizePath(state.currentIniPath));
+      }
       iniFiles = await scanIniFiles(context);
       toolbar.updateFileList(iniFiles, state.currentIniPath);
       await reloadDocument();
@@ -337,7 +345,6 @@ export async function renderToggleManagerTab(container, context) {
           if (state.deletedVarNames) state.deletedVarNames.clear();
           if (state.deletedToggleSections) state.deletedToggleSections.clear();
           state.newSkipSections = [];
-          context.ui.showToast('전체 변경 사항이 성공적으로 저장되었습니다.', 'success');
         },
       });
     },
@@ -396,6 +403,7 @@ export async function renderToggleManagerTab(container, context) {
     rawIni = '';
     doc = { toggles: [], constants: {}, constantVars: [], meshSections: [] };
     iniFiles = [];
+    memoryBufferByPath.clear();
 
     toolbar.updateFileList([], null);
     varsView.updateList();
@@ -407,7 +415,7 @@ export async function renderToggleManagerTab(container, context) {
     meshView.updateDetail();
   }
 
-  async function reloadDocument(preserveSelection = false) {
+  async function reloadDocument(preserveSelection = false, overrideContent = null) {
     if (!state.currentIniPath && !context.workspace?.getCurrentFolder?.()) {
       resetStateAndMemory();
       return;
@@ -418,7 +426,7 @@ export async function renderToggleManagerTab(container, context) {
     const prevMeshId = state.selectedMeshId;
     const prevCallId = state.selectedDrawCallId;
 
-    rawIni = await loadIniContent();
+    rawIni = typeof overrideContent === 'string' ? overrideContent : await loadIniContent();
     doc = parseIniDocument(rawIni);
     state.toggles = doc.toggles;
     state.constants = doc.constants;
@@ -510,9 +518,9 @@ export async function renderToggleManagerTab(container, context) {
   if (typeof context.workspace?.onDidSaveFile === 'function') {
     const unlistenSave = context.workspace.onDidSaveFile(async ({ path, name }) => {
       if (!path) return;
-      const normalize = (p) => p.replace(/\\/g, '/').toLowerCase();
-      const currentNorm = state.currentIniPath ? normalize(state.currentIniPath) : '';
-      const savedNorm = normalize(path);
+      const currentNorm = state.currentIniPath ? normalizePath(state.currentIniPath) : '';
+      const savedNorm = normalizePath(path);
+      memoryBufferByPath.delete(savedNorm);
 
       if (currentNorm && currentNorm === savedNorm) {
         context.logger?.info(`현재 편집 중인 INI 파일 저장 감지: [${name}] 토글 매니저 내용 자동 동기화`);
@@ -524,6 +532,16 @@ export async function renderToggleManagerTab(container, context) {
       }
     });
     unlisteners.push(unlistenSave);
+  }
+
+  // 4) 에디터 탭 닫힘 감지 (저장하지 않고 닫은 경우 메모리 캐시 정리)
+  if (typeof context.workspace?.onDidCloseTab === 'function') {
+    const unlistenCloseTab = context.workspace.onDidCloseTab(({ filePath }) => {
+      if (filePath) {
+        memoryBufferByPath.delete(normalizePath(filePath));
+      }
+    });
+    unlisteners.push(unlistenCloseTab);
   }
 
   // 최초 렌더링
