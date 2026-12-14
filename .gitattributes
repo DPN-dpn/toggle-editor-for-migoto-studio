@@ -1,0 +1,13 @@
+# Exclude non-runtime files from GitHub release archives
+.gitignore export-ignore
+.gitattributes export-ignore
+.github export-ignore
+*.md export-ignore
+LICENSE export-ignore
+__pycache__ export-ignore
+*.pyc export-ignore
+*.pyo export-ignore
+*.pyd export-ignore
+*.zip export-ignore
+.DS_Store export-ignore
+Thumbs.db export-ignore
